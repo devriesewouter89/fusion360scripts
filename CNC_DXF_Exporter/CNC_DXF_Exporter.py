@@ -2,9 +2,12 @@ import adsk.core
 import adsk.fusion
 import traceback
 import math
+import os
+import re
 
 _selected_faces = []
 _handlers = []
+parts_dict = {}
 
 def clean_mm(val_mm):
     """Rondt af op 2 decimalen zonder floating-point ruis en verwijdert overbodige nul-decimalen."""
@@ -12,6 +15,12 @@ def clean_mm(val_mm):
     if rounded.is_integer():
         return str(int(rounded))
     return f"{rounded:g}"
+
+def sanitize_filename(name):
+    """Maakt een body-naam veilig voor gebruik in bestandsnamen."""
+    cleaned = re.sub(r'[\\/*?:"<>|]+', '_', name.strip())
+    cleaned = re.sub(r'\s+', '_', cleaned)
+    return cleaned if cleaned else "Onderdeel"
 
 def get_loop_bbox_area(loop):
     """Berekent de 2D bounding-box oppervlakte van een loop."""
@@ -48,6 +57,7 @@ class SheetSettingsCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             inputs.addValueInput('sheet_height', 'Plaatbreedte (Y)', 'mm', adsk.core.ValueInput.createByReal(125.0))
             inputs.addValueInput('part_spacing', 'Afstand tussen onderdelen', 'mm', adsk.core.ValueInput.createByReal(1.5))
             inputs.addValueInput('edge_margin', 'Veiligheidsmarge plaatrand', 'mm', adsk.core.ValueInput.createByReal(1.0))
+            inputs.addValueInput('min_cutter_diam', 'Min. freesdiameter (binnenhoeken)', 'mm', adsk.core.ValueInput.createByReal(0.6))
 
             inputs.addBoolValueInput('allow_rotation', '90° rotatie toestaan (voor maximale vulling)', True, '', True)
             inputs.addBoolValueInput('auto_straighten', 'Schuine onderdelen automatisch recht leggen op langste zijde', True, '', True)
@@ -117,11 +127,13 @@ class SheetCommandExecuteHandler(adsk.core.CommandEventHandler):
             sheet_h_cm = adsk.core.ValueCommandInput.cast(inputs.itemById('sheet_height')).value
             spacing_cm = adsk.core.ValueCommandInput.cast(inputs.itemById('part_spacing')).value
             margin_cm = adsk.core.ValueCommandInput.cast(inputs.itemById('edge_margin')).value
+            min_cutter_cm = adsk.core.ValueCommandInput.cast(inputs.itemById('min_cutter_diam')).value
             allow_rot = adsk.core.BoolValueCommandInput.cast(inputs.itemById('allow_rotation')).value
             auto_straighten = adsk.core.BoolValueCommandInput.cast(inputs.itemById('auto_straighten')).value
 
             process_and_export_nested_dxf(
-                _selected_faces, sheet_w_cm, sheet_h_cm, spacing_cm, margin_cm, allow_rot, auto_straighten
+                _selected_faces, sheet_w_cm, sheet_h_cm, spacing_cm, margin_cm,
+                min_cutter_cm, allow_rot, auto_straighten
             )
         except:
             app = adsk.core.Application.get()
@@ -192,7 +204,7 @@ def find_minimum_bbox_angle(part_body, temp_brep):
         if geom.curveType == adsk.core.Curve3DTypes.Line3DCurveType:
             dx = geom.endPoint.x - geom.startPoint.x
             dy = geom.endPoint.y - geom.startPoint.y
-            if math.hypot(dx, dy) > 0.5:  # Randen langer dan 5 mm
+            if math.hypot(dx, dy) > 0.5:
                 deg = round(math.degrees(math.atan2(dy, dx)) % 180.0, 4)
                 candidate_angles.add(deg)
 
@@ -333,8 +345,6 @@ def run_single_packing_pass(ordered_parts, sheet_w, sheet_h, spacing, margin, al
     return num_sheets, score, placements
 
 
-parts_dict = {}
-
 def nest_parts_into_sheets(parts, sheet_w, sheet_h, spacing, margin, allow_rotation):
     """
     Test verschillende sorteermethodes (langste zijde, oppervlakte, omtrek, breedte)
@@ -375,7 +385,119 @@ def nest_parts_into_sheets(parts, sheet_w, sheet_h, spacing, margin, allow_rotat
     return best_num_sheets
 
 
-def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm, margin_cm, allow_rot, auto_straighten):
+def check_loop_cutter_radii(loop, min_radius_cm, check_sharp_corners, part_name, layer_label, info_circles, radius_warnings):
+    """
+    Controleert een loop op:
+    1. Bogen (Arc3D) met een straal kleiner dan `min_radius_cm`.
+    2. Scherpe/haakse hoeken tussen twee lijnstukken (Line3D) wanneer `check_sharp_corners` True is.
+    """
+    edges = list(loop.edges)
+    n_edges = len(edges)
+
+    for i, edge in enumerate(edges):
+        geom = edge.geometry
+        if geom.curveType == adsk.core.Curve3DTypes.Arc3DCurveType:
+            r_cm = geom.radius
+            if r_cm < (min_radius_cm - 0.0005):
+                r_mm_str = clean_mm(r_cm * 10.0)
+                min_r_mm_str = clean_mm(min_radius_cm * 10.0)
+                c = geom.center
+                info_circles.append((c.x, c.y, max(min_radius_cm * 1.5, 0.5)))
+                radius_warnings.append(
+                    f"{part_name} [{layer_label}]: Radius {r_mm_str} mm < min. {min_r_mm_str} mm"
+                )
+
+        if check_sharp_corners and geom.curveType == adsk.core.Curve3DTypes.Line3DCurveType and n_edges >= 2:
+            next_edge = edges[(i + 1) % n_edges]
+            next_geom = next_edge.geometry
+            if next_geom.curveType == adsk.core.Curve3DTypes.Line3DCurveType:
+                v1_x = geom.endPoint.x - geom.startPoint.x
+                v1_y = geom.endPoint.y - geom.startPoint.y
+                v2_x = next_geom.endPoint.x - next_geom.startPoint.x
+                v2_y = next_geom.endPoint.y - next_geom.startPoint.y
+                len1 = math.hypot(v1_x, v1_y)
+                len2 = math.hypot(v2_x, v2_y)
+                if len1 > 1e-4 and len2 > 1e-4:
+                    dot = (v1_x * v2_x + v1_y * v2_y) / (len1 * len2)
+                    dot = max(-1.0, min(1.0, dot))
+                    turn_deg = math.degrees(math.acos(dot))
+                    if turn_deg >= 75.0:
+                        corner_pt = geom.endPoint
+                        info_circles.append((corner_pt.x, corner_pt.y, max(min_radius_cm * 1.2, 0.4)))
+                        radius_warnings.append(
+                            f"{part_name} [{layer_label}]: Scherpe binnenhoek ({clean_mm(turn_deg)}°) zonder freesradius"
+                        )
+
+
+def extract_body_geometry_to_maps(c_body, part_thickness_cm, part_name, min_radius_cm,
+                                  root_comp, created_sketches, sketch_map,
+                                  info_circles, radius_warnings, detected_depths,
+                                  label_x=None, label_y=None, label_text=None):
+    """
+    Extraheert buitencontour, binnensleuven en verzonken groeven van één reeds gepositioneerde `c_body`
+    naar `sketch_map` en voert de freesradiuscontrole uit.
+    """
+    part_thickness_raw = part_thickness_cm * 10.0
+    thickness_str = clean_mm(part_thickness_raw)
+
+    bottom_loops = []
+    for f in c_body.faces:
+        if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
+            _, f_norm = f.evaluator.getNormalAtPoint(f.pointOnFace)
+            if f_norm.dotProduct(adsk.core.Vector3D.create(0, 0, -1)) > 0.99:
+                if abs(abs(f.pointOnFace.z) - part_thickness_cm) < 0.02:
+                    for loop in f.loops:
+                        bottom_loops.append((get_loop_bbox_area(loop), loop))
+
+    bottom_loops.sort(key=lambda item: item[0], reverse=True)
+    for l_idx, (_, loop) in enumerate(bottom_loops):
+        if l_idx == 0:
+            layer_name = f"BUITENCONTOUR_DOORGAAND_({thickness_str}mm)"
+            detected_depths.add((layer_name, "Buitencontour volledig doorfrezen (frees AAN DE BUITENZIJDE van lijn)"))
+            check_loop_cutter_radii(
+                loop, min_radius_cm, False, part_name, layer_name, info_circles, radius_warnings
+            )
+        else:
+            layer_name = f"BINNEN_SLEUVEN_DOORGAAND_({thickness_str}mm)"
+            detected_depths.add((layer_name, "Doorgaande sleuven/gaten uitfrezen (frees AAN DE BINNENZIJDE van lijn)"))
+            check_loop_cutter_radii(
+                loop, min_radius_cm, True, part_name, layer_name, info_circles, radius_warnings
+            )
+
+        sketch = get_or_create_sketch(root_comp, sketch_map, created_sketches, layer_name)
+        project_loop_edges_to_sketch(loop, sketch)
+
+    for f in c_body.faces:
+        if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
+            _, f_norm = f.evaluator.getNormalAtPoint(f.pointOnFace)
+            if f_norm.dotProduct(adsk.core.Vector3D.create(0, 0, 1)) > 0.99:
+                depth_raw = abs(f.pointOnFace.z) * 10.0
+                if 0.1 <= depth_raw < (part_thickness_raw - 0.1):
+                    depth_str = clean_mm(depth_raw)
+                    layer_name = f"GROEF_VERZONKEN_{depth_str}mm"
+                    detected_depths.add((layer_name, f"Verzonken pocket/groef frezen tot {depth_str} mm diep (binnenzijde lijn)"))
+                    sketch = get_or_create_sketch(root_comp, sketch_map, created_sketches, layer_name)
+                    for loop in f.loops:
+                        check_loop_cutter_radii(
+                            loop, min_radius_cm, True, part_name, layer_name, info_circles, radius_warnings
+                        )
+                        project_loop_edges_to_sketch(loop, sketch)
+
+    if label_x is not None and label_y is not None and label_text:
+        return ("INFO_EN_LEGENDE", label_x, label_y, 0.6, label_text)
+    return None
+
+
+def cleanup_sketches(created_sketches):
+    for sk in reversed(created_sketches):
+        try:
+            if sk.isValid:
+                sk.deleteMe()
+        except:
+            pass
+
+
+def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm, margin_cm, min_cutter_cm, allow_rot, auto_straighten):
     app = adsk.core.Application.get()
     ui = app.userInterface
     design = adsk.fusion.Design.cast(app.activeProduct)
@@ -383,24 +505,45 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
 
     file_dlg = ui.createFileDialog()
     file_dlg.isMultiSelectEnabled = False
-    file_dlg.title = 'Sla geneste CNC DXF op (voor Hanssens Hout)'
+    file_dlg.title = 'Kies basisnaam voor CNC DXF-map & bestanden'
     file_dlg.filter = 'DXF Bestanden (*.dxf)'
-    file_dlg.initialFilename = 'CNC_Genest_HanssensHout.dxf'
+    file_dlg.initialFilename = 'CNC_Export.dxf'
     if file_dlg.showSave() != adsk.core.DialogResults.DialogOK:
         return
-    dxf_path = file_dlg.filename
 
-    created_sketches = []
-    sketch_map = {}
-    text_items = []
-    detected_depths = set()
+    chosen_path = file_dlg.filename
+    parent_dir = os.path.dirname(chosen_path)
+    base_name = os.path.splitext(os.path.basename(chosen_path))[0]
+    if not base_name:
+        base_name = "CNC_Export"
+
+    # Maak altijd een aparte map aan voor deze export
+    output_dir = os.path.join(parent_dir, f"{base_name}_CNC_DXF")
+    os.makedirs(output_dir, exist_ok=True)
+
+    plateview_dxf_path = os.path.join(output_dir, f"{base_name}_plateview.dxf")
+
     temp_brep = adsk.fusion.TemporaryBRepManager.get()
+    min_radius_cm = max(0.0, min_cutter_cm / 2.0)
+
+    all_created_sketches = []
 
     try:
         prepared_parts = []
+        used_names = {}
+
         for idx, ref_face in enumerate(sel_faces):
             body = ref_face.body
-            comp_name = body.name if body.name else f"Onderdeel_{idx+1}"
+            raw_name = body.name if body.name else f"Onderdeel_{idx+1}"
+            safe_base = sanitize_filename(raw_name)
+
+            # Zorg voor unieke naam indien twee faces/bodies dezelfde naam hebben
+            if safe_base in used_names:
+                used_names[safe_base] += 1
+                unique_safe_name = f"{safe_base}_{used_names[safe_base]}"
+            else:
+                used_names[safe_base] = 1
+                unique_safe_name = safe_base
 
             _, normal = ref_face.evaluator.getNormalAtPoint(ref_face.pointOnFace)
             origin = ref_face.pointOnFace
@@ -422,31 +565,32 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
                 adsk.core.Vector3D.create(0, 0, 1)
             )
 
-            cloned_body = temp_brep.copy(body)
-            temp_brep.transform(cloned_body, transform)
+            # Basis-uitgelijnd lichaam (op (0,0) en rechtgelegd) bewaren voor individuele body-DXF
+            aligned_body = temp_brep.copy(body)
+            temp_brep.transform(aligned_body, transform)
 
-            bbox = cloned_body.boundingBox
+            bbox = aligned_body.boundingBox
             shift0 = adsk.core.Matrix3D.create()
             shift0.translation = adsk.core.Vector3D.create(-bbox.minPoint.x, -bbox.minPoint.y, 0)
-            temp_brep.transform(cloned_body, shift0)
+            temp_brep.transform(aligned_body, shift0)
 
             straighten_deg = 0.0
             if auto_straighten:
-                straighten_deg = find_minimum_bbox_angle(cloned_body, temp_brep)
+                straighten_deg = find_minimum_bbox_angle(aligned_body, temp_brep)
                 if abs(straighten_deg) > 1e-5:
                     s_mat = adsk.core.Matrix3D.create()
                     s_mat.setToRotation(math.radians(straighten_deg), adsk.core.Vector3D.create(0, 0, 1), adsk.core.Point3D.create(0, 0, 0))
-                    temp_brep.transform(cloned_body, s_mat)
-                    bbox = cloned_body.boundingBox
+                    temp_brep.transform(aligned_body, s_mat)
+                    bbox = aligned_body.boundingBox
                     shift1 = adsk.core.Matrix3D.create()
                     shift1.translation = adsk.core.Vector3D.create(-bbox.minPoint.x, -bbox.minPoint.y, 0)
-                    temp_brep.transform(cloned_body, shift1)
+                    temp_brep.transform(aligned_body, shift1)
 
-            bbox = cloned_body.boundingBox
+            bbox = aligned_body.boundingBox
             part_thickness_cm = bbox.maxPoint.z - bbox.minPoint.z
 
             true_area_cm2 = 0.0
-            for f in cloned_body.faces:
+            for f in aligned_body.faces:
                 if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
                     _, f_norm = f.evaluator.getNormalAtPoint(f.pointOnFace)
                     if f_norm.dotProduct(adsk.core.Vector3D.create(0, 0, -1)) > 0.99:
@@ -454,14 +598,65 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
                             true_area_cm2 += f.area
 
             prepared_parts.append({
-                'name': comp_name,
-                'body': cloned_body,
+                'name': raw_name,
+                'safe_name': unique_safe_name,
+                'aligned_body': aligned_body,
+                'plate_body': temp_brep.copy(aligned_body),
                 'w': bbox.maxPoint.x - bbox.minPoint.x,
                 'h': bbox.maxPoint.y - bbox.minPoint.y,
                 'true_area': true_area_cm2 if true_area_cm2 > 0 else (bbox.maxPoint.x - bbox.minPoint.x) * (bbox.maxPoint.y - bbox.minPoint.y),
                 'thickness_cm': part_thickness_cm,
                 'straighten_deg': straighten_deg
             })
+
+        # -------------------------------------------------------------------------
+        # DEEL 1: Genereer aparte DXF per body (_<naam van de body>.dxf)
+        # -------------------------------------------------------------------------
+        individual_files = []
+        all_radius_warnings = []
+
+        for part in prepared_parts:
+            part_sketches = []
+            part_sketch_map = {}
+            part_text_items = []
+            part_info_circles = []
+            part_warnings = []
+            part_depths = set()
+
+            lbl = extract_body_geometry_to_maps(
+                c_body=part['aligned_body'],
+                part_thickness_cm=part['thickness_cm'],
+                part_name=part['name'],
+                min_radius_cm=min_radius_cm,
+                root_comp=root_comp,
+                created_sketches=part_sketches,
+                sketch_map=part_sketch_map,
+                info_circles=part_info_circles,
+                radius_warnings=part_warnings,
+                detected_depths=part_depths,
+                label_x=0.0,
+                label_y=-2.5,
+                label_text=f"{part['name']} ({clean_mm(part['thickness_cm']*10.0)}mm)"
+            )
+            if lbl:
+                part_text_items.append(lbl)
+
+            part_dxf_path = os.path.join(output_dir, f"{base_name}_{part['safe_name']}.dxf")
+            export_combined_dxf(part_sketch_map, part_text_items, part_info_circles, part_dxf_path)
+            cleanup_sketches(part_sketches)
+
+            individual_files.append(os.path.basename(part_dxf_path))
+            all_radius_warnings.extend(part_warnings)
+
+        # -------------------------------------------------------------------------
+        # DEEL 2: Genereer geneste plaatoverzicht (_plateview.dxf)
+        # -------------------------------------------------------------------------
+        plate_sketches = []
+        plate_sketch_map = {}
+        plate_text_items = []
+        plate_info_circles = []
+        plate_warnings = []
+        plate_depths = set()
 
         total_sheets = nest_parts_into_sheets(
             prepared_parts, sheet_w_cm, sheet_h_cm, spacing_cm, margin_cm, allow_rot
@@ -471,7 +666,7 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
         oversized_warnings = []
 
         for part in prepared_parts:
-            c_body = part['body']
+            c_body = part['plate_body']
             s_idx = part['sheet_idx']
             sheet_origin_x = s_idx * (sheet_w_cm + sheet_gap_x)
 
@@ -498,54 +693,26 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
             final_shift.translation = adsk.core.Vector3D.create(sheet_origin_x + part['x'], part['y'], 0)
             temp_brep.transform(c_body, final_shift)
 
-            part_thickness_cm = part['thickness_cm']
-            part_thickness_raw = part_thickness_cm * 10.0
-            thickness_str = clean_mm(part_thickness_raw)
-
-            bottom_loops = []
-            for f in c_body.faces:
-                if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
-                    _, f_norm = f.evaluator.getNormalAtPoint(f.pointOnFace)
-                    if f_norm.dotProduct(adsk.core.Vector3D.create(0, 0, -1)) > 0.99:
-                        if abs(abs(f.pointOnFace.z) - part_thickness_cm) < 0.02:
-                            for loop in f.loops:
-                                bottom_loops.append((get_loop_bbox_area(loop), loop))
-
-            bottom_loops.sort(key=lambda item: item[0], reverse=True)
-            for l_idx, (_, loop) in enumerate(bottom_loops):
-                if l_idx == 0:
-                    layer_name = f"BUITENCONTOUR_DOORGAAND_({thickness_str}mm)"
-                    detected_depths.add((layer_name, "Buitencontour volledig doorfrezen (frees AAN DE BUITENZIJDE van lijn)"))
-                else:
-                    layer_name = f"BINNEN_SLEUVEN_DOORGAAND_({thickness_str}mm)"
-                    detected_depths.add((layer_name, "Doorgaande sleuven/gaten uitfrezen (frees AAN DE BINNENZIJDE van lijn)"))
-
-                sketch = get_or_create_sketch(root_comp, sketch_map, created_sketches, layer_name)
-                project_loop_edges_to_sketch(loop, sketch)
-
-            for f in c_body.faces:
-                if f.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
-                    _, f_norm = f.evaluator.getNormalAtPoint(f.pointOnFace)
-                    if f_norm.dotProduct(adsk.core.Vector3D.create(0, 0, 1)) > 0.99:
-                        depth_raw = abs(f.pointOnFace.z) * 10.0
-                        if 0.1 <= depth_raw < (part_thickness_raw - 0.1):
-                            depth_str = clean_mm(depth_raw)
-                            layer_name = f"GROEF_VERZONKEN_{depth_str}mm"
-                            detected_depths.add((layer_name, f"Verzonken pocket/groef frezen tot {depth_str} mm diep (binnenzijde lijn)"))
-                            sketch = get_or_create_sketch(root_comp, sketch_map, created_sketches, layer_name)
-                            for loop in f.loops:
-                                project_loop_edges_to_sketch(loop, sketch)
-
             rot_tag = " [90°]" if part['rotated_90'] else ""
-            text_items.append((
-                "INFO_EN_LEGENDE",
-                sheet_origin_x + part['x'] + 0.5,
-                part['y'] + 0.5,
-                0.6,
-                f"{part['name']}{rot_tag}"
-            ))
+            lbl = extract_body_geometry_to_maps(
+                c_body=c_body,
+                part_thickness_cm=part['thickness_cm'],
+                part_name=part['name'],
+                min_radius_cm=min_radius_cm,
+                root_comp=root_comp,
+                created_sketches=plate_sketches,
+                sketch_map=plate_sketch_map,
+                info_circles=plate_info_circles,
+                radius_warnings=plate_warnings,
+                detected_depths=plate_depths,
+                label_x=sheet_origin_x + part['x'] + 0.5,
+                label_y=part['y'] + 0.5,
+                label_text=f"{part['name']}{rot_tag}"
+            )
+            if lbl:
+                plate_text_items.append(lbl)
 
-        info_sk = get_or_create_sketch(root_comp, sketch_map, created_sketches, "INFO_EN_LEGENDE")
+        info_sk = get_or_create_sketch(root_comp, plate_sketch_map, plate_sketches, "INFO_EN_LEGENDE")
         info_lines = info_sk.sketchCurves.sketchLines
 
         sheet_area = sheet_w_cm * sheet_h_cm
@@ -563,7 +730,7 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
             used_area = sum(p['true_area'] for p in prepared_parts if p['sheet_idx'] == s_idx)
             pct = round((used_area / sheet_area) * 100.0, 1)
 
-            text_items.append((
+            plate_text_items.append((
                 "INFO_EN_LEGENDE",
                 sx,
                 sheet_h_cm + 2.0,
@@ -573,34 +740,42 @@ def process_and_export_nested_dxf(sel_faces, sheet_w_cm, sheet_h_cm, spacing_cm,
 
         legend_x = total_sheets * (sheet_w_cm + sheet_gap_x)
         add_legend_to_sketch(
-            root_comp, sketch_map, created_sketches, text_items, detected_depths,
-            legend_x, total_sheets, sheet_w_cm, sheet_h_cm, spacing_cm
+            root_comp, plate_sketch_map, plate_sketches, plate_text_items, plate_depths,
+            legend_x, total_sheets, sheet_w_cm, sheet_h_cm, spacing_cm, min_cutter_cm, plate_warnings
         )
 
-        export_combined_dxf(sketch_map, text_items, dxf_path)
+        export_combined_dxf(plate_sketch_map, plate_text_items, plate_info_circles, plateview_dxf_path)
+        cleanup_sketches(plate_sketches)
 
-        for sk in reversed(created_sketches):
-            if sk.isValid:
-                sk.deleteMe()
-
-        warn_msg = ""
+        warn_sections = []
         if oversized_warnings:
-            warn_msg = "\n\nLET OP: Volgende onderdelen zijn groter dan de gekozen plaatmaat:\n- " + "\n- ".join(oversized_warnings)
+            warn_sections.append(
+                "Onderdelen groter dan plaatmaat:\n- " + "\n- ".join(oversized_warnings)
+            )
+        if all_radius_warnings:
+            unique_warns = list(dict.fromkeys(all_radius_warnings))
+            shown_warns = unique_warns[:15]
+            extra_txt = f"\n... en nog {len(unique_warns) - 15} andere melding(en) in de DXF-legende." if len(unique_warns) > 15 else ""
+            warn_sections.append(
+                f"Freesradius / binnenhoek-controle (min. frees Ø {clean_mm(min_cutter_cm*10)} mm / radius {clean_mm(min_radius_cm*10)} mm):\n- "
+                + "\n- ".join(shown_warns) + extra_txt
+            )
+
+        warn_msg = ("\n\nLET OP:\n" + "\n\n".join(warn_sections)) if warn_sections else (
+            f"\n\nFreesradiuscontrole OK: geen te kleine radii of scherpe binnenhoeken gevonden (min. frees Ø {clean_mm(min_cutter_cm*10)} mm)."
+        )
 
         ui.messageBox(
-            f'DXF succesvol aangemaakt!\n\n'
-            f'Benodigd aantal platen ({clean_mm(sheet_w_cm*10)} x {clean_mm(sheet_h_cm*10)} mm): {total_sheets} plaat/platen\n'
-            f'Bestand: {dxf_path}{warn_msg}',
-            'Nesting & Export Voltooid'
+            f'DXF-export voltooid!\n\n'
+            f'Map: {output_dir}\n'
+            f'Plaatoverzicht: {os.path.basename(plateview_dxf_path)} ({total_sheets} plaat/platen)\n'
+            f'Losse onderdeel-DXF\'s ({len(individual_files)}): {", ".join(individual_files[:6])}'
+            f'{" ..." if len(individual_files) > 6 else ""}{warn_msg}',
+            'Export Voltooid'
         )
 
     except:
-        for sk in reversed(created_sketches):
-            try:
-                if sk.isValid:
-                    sk.deleteMe()
-            except:
-                pass
+        cleanup_sketches(all_created_sketches)
         ui.messageBox('Fout tijdens DXF-generatie:\n{}'.format(traceback.format_exc()))
 
 
@@ -640,16 +815,19 @@ def project_loop_edges_to_sketch(loop, sketch):
                 arcs.addByThreePoints(p_start, p_mid, p_end)
 
 
-def add_legend_to_sketch(comp, sketch_map, created_sketches, text_items, detected_depths, x_pos, total_sheets, sheet_w, sheet_h, spacing):
+def add_legend_to_sketch(comp, sketch_map, created_sketches, text_items, detected_depths, x_pos, total_sheets, sheet_w, sheet_h, spacing, min_cutter_cm, radius_warnings):
     sk = get_or_create_sketch(comp, sketch_map, created_sketches, "INFO_EN_LEGENDE")
     lines = sk.sketchCurves.sketchLines
 
     y_cursor = sheet_h
     line_step = 2.0
+    min_r_mm = clean_mm(min_cutter_cm * 5.0)
+    min_d_mm = clean_mm(min_cutter_cm * 10.0)
 
     legend_lines = [
         "=== CNC FREESINSTRUCTIES & LEGENDE (HANSSENS HOUT) ===",
         f"PLAATOVERZICHT: {total_sheets} plaat/platen van {clean_mm(sheet_w*10)} x {clean_mm(sheet_h*10)} mm (tussenruimte {clean_mm(spacing*10)} mm)",
+        f"FREESCONTROLE: Min. frees Ø {min_d_mm} mm (min. binnenradius {min_r_mm} mm)",
         "",
         "BELANGRIJK - ZICHTZIJDE & PLAATKWALITEIT:",
         "- De getekende bovenzijde (met alle groeven/pockets) is de NIET-ZICHTBARE kant.",
@@ -662,7 +840,16 @@ def add_legend_to_sketch(comp, sketch_map, created_sketches, text_items, detecte
     for layer_name, desc in sorted(detected_depths):
         legend_lines.append(f"- Laag [{layer_name}]: {desc}")
 
-    legend_lines.append("- Laag [INFO_EN_LEGENDE]: Plaatkaders & tekst/info (NIET frezen).")
+    legend_lines.append("- Laag [INFO_EN_LEGENDE]: Plaatkaders, waarschuwingscirkels & tekst/info (NIET frezen).")
+
+    if radius_warnings:
+        unique_warns = list(dict.fromkeys(radius_warnings))
+        legend_lines.append("")
+        legend_lines.append(f"AANDACHTSPUNTEN BINNENHOEKEN / RADIussen ({len(unique_warns)}):")
+        for w_str in unique_warns[:12]:
+            legend_lines.append(f"  ! {w_str}")
+        if len(unique_warns) > 12:
+            legend_lines.append(f"  ! (+ {len(unique_warns) - 12} extra meldingen)")
 
     for text_str in legend_lines:
         if text_str:
@@ -670,8 +857,8 @@ def add_legend_to_sketch(comp, sketch_map, created_sketches, text_items, detecte
         y_cursor -= line_step
 
     p_tl = adsk.core.Point3D.create(x_pos + 1.0, sheet_h + 1.5, 0)
-    p_tr = adsk.core.Point3D.create(x_pos + 145.0, sheet_h + 1.5, 0)
-    p_br = adsk.core.Point3D.create(x_pos + 145.0, y_cursor - 0.5, 0)
+    p_tr = adsk.core.Point3D.create(x_pos + 155.0, sheet_h + 1.5, 0)
+    p_br = adsk.core.Point3D.create(x_pos + 155.0, y_cursor - 0.5, 0)
     p_bl = adsk.core.Point3D.create(x_pos + 1.0, y_cursor - 0.5, 0)
     lines.addByTwoPoints(p_tl, p_tr)
     lines.addByTwoPoints(p_tr, p_br)
@@ -679,7 +866,7 @@ def add_legend_to_sketch(comp, sketch_map, created_sketches, text_items, detecte
     lines.addByTwoPoints(p_bl, p_tl)
 
 
-def export_combined_dxf(sketch_map, text_items, dxf_path):
+def export_combined_dxf(sketch_map, text_items, info_circles, dxf_path):
     layer_colors = {
         "INFO_EN_LEGENDE": 7,
     }
@@ -734,6 +921,13 @@ def export_combined_dxf(sketch_map, text_items, dxf_path):
                     f"10\n{c.x * 10.0:.4f}\n20\n{c.y * 10.0:.4f}\n30\n0.0\n"
                     f"40\n{r:.4f}\n50\n{ang_start:.4f}\n51\n{ang_end:.4f}\n"
                 )
+
+        for cx_cm, cy_cm, r_cm in info_circles:
+            f.write(
+                f"0\nCIRCLE\n8\nINFO_EN_LEGENDE\n"
+                f"10\n{cx_cm * 10.0:.4f}\n20\n{cy_cm * 10.0:.4f}\n30\n0.0\n"
+                f"40\n{r_cm * 10.0:.4f}\n"
+            )
 
         for lname, x_cm, y_cm, h_cm, txt_str in text_items:
             f.write(
